@@ -14,6 +14,7 @@ import {
   GITHUB_OIDC_ENV_ALLOWLIST,
   resolvePublishAuthMode,
   preparePublishEnvironment,
+  shouldEnableProvenance,
   buildPublishArgs,
 } from "./publish-sdk-release.mjs";
 
@@ -612,18 +613,39 @@ try {
     }
     assert.equal(fs.readFileSync(tokenPrepared.env.NPM_CONFIG_USERCONFIG, "utf8"), "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n");
 
-    const oidcPublicArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", publicRegistry, "oidc");
-    assert.ok(oidcPublicArgs.includes("--provenance"), "OIDC public npm publish must pass --provenance");
-    const tokenPublicArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", publicRegistry, "token");
+    const approvedRevision = "a".repeat(40);
+    const mismatchedRevision = "c".repeat(40);
+    assert.equal(shouldEnableProvenance(publicRegistry, "oidc", approvedRevision, oidcSourceEnv), true);
+    assert.equal(shouldEnableProvenance(publicRegistry, "oidc", mismatchedRevision, oidcSourceEnv), false);
+    assert.equal(shouldEnableProvenance(publicRegistry, "oidc", approvedRevision, { ...oidcSourceEnv, GITHUB_SHA: "" }), false);
+    assert.equal(shouldEnableProvenance(publicRegistry, "token", approvedRevision, oidcSourceEnv), false);
+    assert.equal(shouldEnableProvenance(new URL(registry), "oidc", approvedRevision, oidcSourceEnv), false);
+
+    const oidcPublicArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", publicRegistry, "oidc", {
+      provenance: shouldEnableProvenance(publicRegistry, "oidc", approvedRevision, oidcSourceEnv),
+    });
+    assert.ok(oidcPublicArgs.includes("--provenance"), "OIDC public npm publish with matching GITHUB_SHA must pass --provenance");
+    assert.equal(oidcPublicArgs.includes("--provenance=false"), false);
+    const oidcMismatchedArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", publicRegistry, "oidc", {
+      provenance: shouldEnableProvenance(publicRegistry, "oidc", mismatchedRevision, oidcSourceEnv),
+    });
+    assert.ok(oidcMismatchedArgs.includes("--provenance=false"), "OIDC public npm publish with mismatched GITHUB_SHA must disable automatic provenance");
+    assert.equal(oidcMismatchedArgs.includes("--provenance"), false);
+    const tokenPublicArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", publicRegistry, "token", { provenance: false });
     assert.equal(tokenPublicArgs.includes("--provenance"), false, "token mode should not force --provenance");
-    const oidcLoopbackArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", new URL(registry), "oidc");
-    assert.equal(oidcLoopbackArgs.includes("--provenance"), false, "loopback proof registry should not invoke public Sigstore");
+    assert.equal(tokenPublicArgs.includes("--provenance=false"), false);
+    const oidcLoopbackArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", new URL(registry), "oidc", {
+      provenance: shouldEnableProvenance(new URL(registry), "oidc", approvedRevision, oidcSourceEnv),
+    });
+    assert.ok(oidcLoopbackArgs.includes("--provenance=false"), "loopback proof registry must disable automatic provenance");
+    assert.equal(oidcLoopbackArgs.includes("--provenance"), false);
 
     return {
       defaultVerifyTimeoutMs: DEFAULT_VERIFY_TIMEOUT_MS,
       allowlistedVars: GITHUB_OIDC_ENV_ALLOWLIST.length,
       oidcNpmrcEmpty: true,
-      provenancePassedForPublicNpm: true,
+      provenancePassedWhenRevisionMatches: true,
+      provenanceDisabledOnRevisionMismatch: true,
     };
   });
   await check("OIDC publication uploads approved archives without NODE_AUTH_TOKEN or _authToken", async () => {
@@ -657,6 +679,7 @@ try {
         assert.equal(oidcTokenExchanges.length, 4);
         const journal = JSON.parse(fs.readFileSync(path.join(copy, "publication.json"), "utf8"));
         assert.equal(journal.authMode, "oidc");
+        assert.equal(journal.provenance, false);
         assert.equal(journal.packages.length, 4);
         assert.ok(journal.packages.every(p => p.uploaded === true && p.verified === true));
         return { hostNpmSupportsOidc: true, uploaded: 4, oidcExchanges: oidcTokenExchanges.length };

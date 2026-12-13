@@ -175,8 +175,10 @@ plus either GitHub Actions OIDC (`ACTIONS_ID_TOKEN_REQUEST_URL` and
 `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) or an explicit `NODE_AUTH_TOKEN` (for
 loopback proofs and emergency manual runs) enable publication. It captures and
 validates every archive before npm runs, publishes private copies with
-scripts/workspaces disabled (and `--provenance` in OIDC mode on
-`https://registry.npmjs.org/`), then checks registry integrity and downloads the
+scripts/workspaces disabled (passing `--provenance` in OIDC mode on
+`https://registry.npmjs.org/` when `GITHUB_SHA` matches the approved revision,
+and `--provenance=false` otherwise so provenance never attests a mismatched
+commit), then checks registry integrity and downloads the
 registry bytes to compare their digests. The npm dist-tag must match the
 approved package configuration. Registry URLs require HTTPS; HTTP at
 `127.0.0.1` exists only for the repeatable E2E proof.
