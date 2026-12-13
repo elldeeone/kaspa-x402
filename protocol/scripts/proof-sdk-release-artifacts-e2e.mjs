@@ -10,6 +10,12 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { normalizeNpmPackOutput } from "./npm-pack-output.mjs";
 import {
+  EXPECTED_REPOSITORY_URL,
+  PUBLIC_PACKAGE_DIRECTORIES,
+  normalizeRepositoryUrl,
+  validatePackageRepository,
+} from "./sdk-release-artifacts.mjs";
+import {
   DEFAULT_VERIFY_TIMEOUT_MS,
   GITHUB_OIDC_ENV_ALLOWLIST,
   resolvePublishAuthMode,
@@ -315,6 +321,85 @@ try {
     const manifestBytes = Buffer.from(JSON.stringify(m)); fs.writeFileSync(path.join(copy, "manifest.json"), manifestBytes);
     const r = await inspect(copy, crypto.createHash("sha256").update(manifestBytes).digest("hex"));
     assert.notEqual(r.code, 0); assert.match(r.stderr, /missing public export/); return { rejected: true };
+  });
+  await check("all public SDK package manifests declare valid provenance repository metadata", async () => {
+    const verified = [];
+    for (const [name, expectedDirectory] of Object.entries(PUBLIC_PACKAGE_DIRECTORIES)) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(root, expectedDirectory.slice("protocol/".length), "package.json"), "utf8"));
+      assert.equal(manifest.name, name);
+      const validated = validatePackageRepository(manifest);
+      assert.equal(validated.normalizedUrl, EXPECTED_REPOSITORY_URL);
+      assert.equal(validated.directory, expectedDirectory);
+      verified.push({ name, url: validated.url, normalizedUrl: validated.normalizedUrl, directory: validated.directory });
+    }
+    assert.equal(normalizeRepositoryUrl("https://github.com/elldeeone/kaspa-x402.git"), EXPECTED_REPOSITORY_URL);
+    assert.equal(normalizeRepositoryUrl("git+https://github.com/elldeeone/kaspa-x402.git"), EXPECTED_REPOSITORY_URL);
+    assert.equal(normalizeRepositoryUrl("https://github.com/elldeeone/kaspa-x402"), EXPECTED_REPOSITORY_URL);
+    for (const badUrl of [
+      "",
+      "git://github.com/elldeeone/kaspa-x402.git",
+      "https://github.com/elldeeone/kaspa-x402.git?ref=main",
+      "https://github.com/elldeeone/kaspa-x402/sub/..",
+    ]) {
+      assert.throws(() => normalizeRepositoryUrl(badUrl), /repository\.url/);
+    }
+    assert.throws(() => validatePackageRepository({ name: "@kaspa-x402/core" }), /repository object/);
+    assert.throws(() => validatePackageRepository({
+      name: "@kaspa-x402/core",
+      repository: { type: "svn", url: "https://github.com/elldeeone/kaspa-x402.git", directory: "protocol/packages/core" },
+    }), /repository\.type/);
+    assert.throws(() => validatePackageRepository({
+      name: "@kaspa-x402/core",
+      repository: { type: "git", url: "https://github.com/Elldeeone/kaspa-x402.git", directory: "protocol/packages/core" },
+    }), /repository\.url/);
+    assert.throws(() => validatePackageRepository({
+      name: "@kaspa-x402/core",
+      repository: { type: "git", url: "https://github.com/elldeeone/kaspa-x402.git", directory: "packages/core" },
+    }), /repository\.directory/);
+    return { packages: verified };
+  });
+  await check("missing or mismatched repository metadata fails release preparation and archive inspection", async () => {
+    const badSource = path.join(temporary, "missing-repo-source");
+    fs.mkdirSync(badSource);
+    fs.cpSync(root, path.join(badSource, "protocol"), {
+      recursive: true,
+      filter: f => !path.relative(root, f).split(path.sep).some(p => ["node_modules", "dist", ".git", ".npmrc", "coverage"].includes(p) || p.startsWith(".kaspa-x402-") || p.startsWith(".env")),
+    });
+    const coreManifestPath = path.join(badSource, "protocol/packages/core/package.json");
+    const coreManifest = JSON.parse(fs.readFileSync(coreManifestPath, "utf8"));
+    delete coreManifest.repository;
+    fs.writeFileSync(coreManifestPath, JSON.stringify(coreManifest, null, 2) + "\n");
+    for (const argv of [["init", "--quiet"], ["add", "."], ["-c", "user.name=SDK proof", "-c", "user.email=proof@example.invalid", "commit", "--quiet", "-m", "Missing repository fixture"]]) {
+      const r = await run("git", argv, badSource);
+      assert.equal(r.code, 0, r.stderr);
+    }
+    const badRevision = (await run("git", ["rev-parse", "HEAD"], badSource)).stdout.trim();
+    const badOut = path.join(temporary, "missing-repo-bundle");
+    const prepResult = await run(process.execPath, [path.join(root, "scripts/prepare-sdk-release.mjs"), "--revision", badRevision, "--out", badOut], badSource);
+    assert.notEqual(prepResult.code, 0);
+    assert.match(prepResult.stderr, /repository object/);
+    assert.equal(fs.existsSync(badOut), false);
+
+    const directory = fixture("archive-bad-repo", "server");
+    const serverManifestPath = path.join(directory, "package.json");
+    const serverManifest = JSON.parse(fs.readFileSync(serverManifestPath, "utf8"));
+    serverManifest.repository = { ...serverManifest.repository, directory: "protocol/packages/client" };
+    fs.writeFileSync(serverManifestPath, JSON.stringify(serverManifest, null, 2) + "\n");
+    const copy = path.join(temporary, "bad-repo-bundle");
+    fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+    const packed = await run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", copy], directory);
+    assert.equal(packed.code, 0, packed.stderr);
+    const m = JSON.parse(fs.readFileSync(path.join(copy, "manifest.json")));
+    const pkg = m.packages.find(p => p.name === "@kaspa-x402/server");
+    const bytes = fs.readFileSync(path.join(copy, pkg.filename));
+    pkg.sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+    pkg.integrity = "sha512-" + crypto.createHash("sha512").update(bytes).digest("base64");
+    const manifestBytes = Buffer.from(JSON.stringify(m));
+    fs.writeFileSync(path.join(copy, "manifest.json"), manifestBytes);
+    const inspectResult = await inspect(copy, crypto.createHash("sha256").update(manifestBytes).digest("hex"));
+    assert.notEqual(inspectResult.code, 0);
+    assert.match(inspectResult.stderr, /repository\.directory/);
+    return { preparationRejected: true, archiveInspectionRejected: true };
   });
   let baselinePublished;
   await check("publisher uploads only the approved archives without lifecycle execution", async () => {

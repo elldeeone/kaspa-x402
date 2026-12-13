@@ -1,16 +1,24 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { normalizeNpmPackOutput } from "./npm-pack-output.mjs";
+import {
+  PUBLIC_PACKAGES,
+  PUBLIC_PACKAGE_DIRECTORIES,
+  validatePackageRepository,
+} from "./sdk-release-artifacts.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const PUBLIC_PACKAGES = [
-  "@kaspa-x402/core",
-  "@kaspa-x402/covenant",
-  "@kaspa-x402/client",
-  "@kaspa-x402/server",
-];
+for (const [name, directory] of Object.entries(PUBLIC_PACKAGE_DIRECTORIES)) {
+  const manifestPath = path.join(root, directory.slice("protocol/".length), "package.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  if (manifest.name !== name) {
+    throw new Error(`unexpected package manifest at ${manifestPath}`);
+  }
+  validatePackageRepository(manifest);
+}
 
 const args = [
   "pack",
