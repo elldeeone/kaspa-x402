@@ -7,7 +7,59 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 
 export const PUBLIC_PACKAGES = ["core", "covenant", "client", "server"].map(n => `@kaspa-x402/${n}`);
+export const EXPECTED_REPOSITORY_URL = "https://github.com/elldeeone/kaspa-x402";
+export const PUBLIC_PACKAGE_DIRECTORIES = Object.freeze(
+  Object.fromEntries(PUBLIC_PACKAGES.map(name => [name, `protocol/packages/${name.slice("@kaspa-x402/".length)}`])),
+);
 export const MAX_TARBALL_BYTES = 16 * 1024 * 1024;
+export function normalizeRepositoryUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl || rawUrl !== rawUrl.trim()) {
+    throw new Error("package repository.url must be a non-empty URL string");
+  }
+  const candidate = rawUrl.startsWith("git+") ? rawUrl.slice(4) : rawUrl;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`package repository.url is invalid: ${rawUrl}`);
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    parsed.search ||
+    parsed.hash ||
+    candidate !== `${parsed.origin}${parsed.pathname}`
+  ) {
+    throw new Error(`package repository.url must be a clean HTTPS repository URL: ${rawUrl}`);
+  }
+  const pathname = parsed.pathname.endsWith(".git")
+    ? parsed.pathname.slice(0, -4)
+    : parsed.pathname.replace(/\/$/, "");
+  return `${parsed.origin}${pathname}`;
+}
+export function validatePackageRepository(manifest) {
+  const expectedDirectory = Object.hasOwn(PUBLIC_PACKAGE_DIRECTORIES, manifest?.name)
+    ? PUBLIC_PACKAGE_DIRECTORIES[manifest.name]
+    : undefined;
+  if (!expectedDirectory) throw new Error("unexpected public package identity");
+  const repo = manifest?.repository;
+  if (!repo || typeof repo !== "object" || Array.isArray(repo)) {
+    throw new Error(`${manifest.name} package.json must declare a repository object for npm provenance`);
+  }
+  if (repo.type !== "git") {
+    throw new Error(`${manifest.name} package.json repository.type must be "git"`);
+  }
+  const normalizedUrl = normalizeRepositoryUrl(repo.url);
+  if (normalizedUrl !== EXPECTED_REPOSITORY_URL) {
+    throw new Error(`${manifest.name} package.json repository.url must normalize to ${EXPECTED_REPOSITORY_URL}, got ${repo.url}`);
+  }
+  if (repo.directory !== expectedDirectory) {
+    throw new Error(`${manifest.name} package.json repository.directory must be ${expectedDirectory}, got ${repo.directory ?? "<missing>"}`);
+  }
+  return { type: repo.type, url: repo.url, normalizedUrl, directory: repo.directory };
+}
 export const sha256 = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 export const integrity = bytes => "sha512-" + crypto.createHash("sha512").update(bytes).digest("base64");
 export function argumentsFor(argv, keys, flags = []) {
@@ -158,6 +210,7 @@ export function inspectTarball(bytes) {
   }
   requireFile(manifest.main); requireFile(manifest.types);
   if (manifest.publishConfig?.access !== "public" || Object.keys(manifest.publishConfig).some(k => !["access", "tag"].includes(k))) throw new Error("package registry/access must be controlled by the publisher");
+  validatePackageRepository(manifest);
   return { manifest, exports, files: [...files].map(([file, content]) => ({ path: file, bytes: content.length, sha256: sha256(content) })) };
 }
 

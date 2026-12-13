@@ -3,8 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { PUBLIC_PACKAGES, argumentsFor, cleanEnvironment, run, sha256, integrity, readFile,
-  exportRevision, inspectTarball, validateCompilerProof } from "./sdk-release-artifacts.mjs";
+import { PUBLIC_PACKAGES, PUBLIC_PACKAGE_DIRECTORIES, argumentsFor, cleanEnvironment, run, sha256, integrity, readFile,
+  exportRevision, inspectTarball, validateCompilerProof, validatePackageRepository } from "./sdk-release-artifacts.mjs";
 import { normalizeNpmPackOutput } from "./npm-pack-output.mjs";
 import { writeNetworkFixture } from "./sdk-network-fixture.mjs";
 
@@ -18,6 +18,12 @@ try {
   const env = cleanEnvironment(path.join(temporary, "home"));
   const snapshot = path.join(temporary, "protocol"); fs.mkdirSync(snapshot, { mode: 0o700 });
   const source = exportRevision(process.cwd(), args["--revision"], snapshot, env);
+  for (const [name, directory] of Object.entries(PUBLIC_PACKAGE_DIRECTORIES)) {
+    const relativeManifest = `${directory.slice("protocol/".length)}/package.json`;
+    const pkgManifest = JSON.parse(readFile(path.join(snapshot, relativeManifest)).toString("utf8"));
+    if (pkgManifest.name !== name) throw new Error(`unexpected package manifest at ${relativeManifest}`);
+    validatePackageRepository(pkgManifest);
+  }
   let compilerBytes, compilerProvenance;
   if (args["--compiler-proof"]) {
     compilerBytes = readFile(path.resolve(args["--compiler-proof"]));
