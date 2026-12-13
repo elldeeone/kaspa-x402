@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  GATEWAY_RELEASE_VERSION,
   MIN_REFERENCE_ONCHAIN_OUTPUT_SOMPI,
   readGatewayConfig,
   type GatewayEnv,
@@ -174,14 +175,14 @@ describe("gateway config", () => {
       enabled: false,
       siteBaseUrl: "https://kaspa-x402.org",
       gatewayBaseUrl: "https://demo.kaspa-x402.org",
-      releaseVersion: "1.0.1",
+      releaseVersion: GATEWAY_RELEASE_VERSION,
     });
   });
 
   it("rejects an invalid release canary version", () => {
     expect(() =>
       readGatewayConfig({ ...BASE_ENV, KASPA_X402_RELEASE_VERSION: "latest" }),
-    ).toThrow("KASPA_X402_RELEASE_VERSION must be 1.0.1");
+    ).toThrow(`KASPA_X402_RELEASE_VERSION must be ${GATEWAY_RELEASE_VERSION}`);
   });
 
   it("rejects invalid operator switch values", () => {

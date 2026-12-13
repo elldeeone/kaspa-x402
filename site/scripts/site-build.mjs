@@ -168,7 +168,7 @@ function writeHomePage() {
 
     <h2 id="status">Status</h2>
     <ul>
-      <li>Standard and SDK: <code>${escapeHtml(releaseLabel)}</code>, covering all four native profiles. ${publicationStatus === "published" ? "The four public packages are available" : "The packages are awaiting publication"} on npm's <code>${escapeHtml(releaseChannel)}</code> channel. See the <a href="/docs/v1-release/">${escapeHtml(releaseVersion)} release notes</a>.</li>
+      <li>Standard and SDK: <code>${escapeHtml(releaseLabel)}</code>, covering all four native profiles. ${publicationStatus === "published" ? "The four public packages are available" : "The packages are awaiting publication"} on npm's <code>${escapeHtml(releaseChannel)}</code> channel. See the <a href="/docs/v1-release/">v${escapeHtml(releaseVersion.split(".")[0])} release notes</a>.</li>
       <li>SDK supports <code>kaspa:testnet-10</code> and explicit opt-in <code>kaspa:mainnet</code>. Testnet-10 is the default. See <a href="/docs/mainnet-readiness/">production operating requirements</a>.</li>
       <li>Hosted demo: <a href="${escapeAttribute(demo.origin)}"><code>demo.kaspa-x402.org</code></a> runs <code>${escapeHtml(demo.version)}</code> on <strong>Testnet only</strong>. <a href="/demo/">Try a payment</a> or read the <a href="/docs/testnet-gateway/">gateway guide</a>.</li>
       <li>Standards: the <code>kaspa:*</code> identifiers remain proposed x402/CAIP names. This release does not claim upstream registry adoption.</li>
