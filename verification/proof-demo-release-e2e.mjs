@@ -33,6 +33,8 @@ let nodeSnapshotUnavailable = false;
 let recoveryReadbacks = 0;
 let recoveryDagReads = 0;
 let removedRecoveryTipsServed = 0;
+// Covenant id the fixture node reports on the payment output, per read path.
+const reportedCovenant = { utxo: null, readback: null };
 const vector = JSON.parse(fs.readFileSync(new URL('../protocol/vectors/exact/consensus-profiles.json', import.meta.url))).expected.standardNative;
 
 function signedExactPayment(accepted, url, sequence, {
@@ -84,6 +86,9 @@ function transactionReadback({ artifact }) {
   return {
     ...artifact,
     inputs: artifact.inputs.map(input => ({ ...input, sequence: JSON.rawJSON(input.sequence) })),
+    outputs: artifact.outputs.map((output, index) => index === 0 && reportedCovenant.readback
+      ? { ...output, covenant: { authorizingInput: 0, covenantId: reportedCovenant.readback } }
+      : output),
   };
 }
 
@@ -97,7 +102,9 @@ function fixtureUtxos(addresses) {
   }
   if (accepted && addresses.includes(merchant)) {
     const { value: amount, scriptPublicKey } = artifact.outputs[0];
-    return [{ outpoint: { transactionId: artifact.id, index: 0 }, utxoEntry: { amount, scriptPublicKey } }];
+    const covenantId = reportedCovenant.utxo;
+    return [{ outpoint: { transactionId: artifact.id, index: 0 },
+      utxoEntry: { amount, scriptPublicKey, ...(covenantId ? { covenantId } : {}) } }];
   }
   return [];
 }
@@ -427,6 +434,55 @@ try {
     return { first: first.status, conflict: conflict.status,
       retry: retry.status, unavailableConflict: unavailableConflict.status, afterPayment: afterPayment.status,
       originalSubmissions: original.submissions.length };
+  });
+  await check('actual Worker refuses a payment output the node reports as covenant-bound', async () => {
+    const url = 'https://demo.kaspa-x402.org/exact/report';
+    const headers = { 'cf-connecting-ip': '192.0.2.1' };
+    const sequence = vector.transaction.inputs[0].sequence;
+    const bound = 'c0'.repeat(32);
+    const offerFor = async () => {
+      const offer = await worker.dispatchFetch(url, { headers });
+      assert.equal(offer.status, 402, await offer.clone().text());
+      return decodePaymentRequiredHeader(offer.headers.get('payment-required')).accepts[0];
+    };
+    const pay = payment => worker.dispatchFetch(url, { headers: { ...headers, 'payment-signature': payment.header } });
+    acceptedOriginMatches = true;
+    try {
+      // Path 1: the post-submit PNN UTXO check sees the binding on the payment output.
+      reportedCovenant.utxo = bound;
+      const utxoBound = signedExactPayment(await offerFor(), url, sequence, {
+        paymentIdentifier: 'demo-release-covenant-utxo', fundingId: 'demo-release-covenant-utxo-funding' });
+      pendingPayment = utxoBound;
+      const utxoResponse = await pay(utxoBound);
+      assert.notEqual(utxoResponse.status, 200, await utxoResponse.clone().text());
+      assert.equal(utxoResponse.headers.get('payment-response'), null);
+      assert.deepEqual(utxoBound.submissions, [sequence]);
+      reportedCovenant.utxo = null;
+
+      // Path 2: the submission acknowledgement is lost, so settlement can only
+      // come from the full accepted-transaction readback, which reports the binding.
+      reportedCovenant.readback = bound;
+      const readbackBound = signedExactPayment(await offerFor(), url, sequence, {
+        paymentIdentifier: 'demo-release-covenant-readback', fundingId: 'demo-release-covenant-readback-funding',
+        submissionFailure: 'lost-acknowledgement', authorizationLifetimeMs: 5_000 });
+      pendingPayment = readbackBound;
+      const first = await pay(readbackBound);
+      assert.equal(first.status, 503, await first.clone().text());
+      assert.equal(first.headers.get('payment-response'), null);
+      const readbacksBefore = recoveryReadbacks;
+      await new Promise(resolve => setTimeout(resolve,
+        Math.max(0, Date.parse(readbackBound.authorizationExpiresAt) - Date.now() + 100)));
+      const recovery = await pay(readbackBound);
+      assert.notEqual(recovery.status, 200, await recovery.clone().text());
+      assert.equal(recovery.headers.get('payment-response'), null);
+      assert.ok(recoveryReadbacks > readbacksBefore, 'recovery must reach the accepted-transaction readback');
+      assert.deepEqual(readbackBound.submissions, [sequence], 'recovery must not rebroadcast');
+      return { utxoPath: utxoResponse.status, readbackPath: { first: first.status, recovery: recovery.status },
+        readbacks: recoveryReadbacks - readbacksBefore };
+    } finally {
+      reportedCovenant.utxo = null;
+      reportedCovenant.readback = null;
+    }
   });
   await check('actual Worker reaches the bounded node transport during head registration', async () => {
     const before = upstreamCalls;

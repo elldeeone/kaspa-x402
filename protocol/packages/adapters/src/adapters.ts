@@ -1433,9 +1433,21 @@ export class KaspaPnnClient {
     }
     return entries.some((entry) => {
       const utxo = pnnUtxo(entry);
+      if (
+        utxo.outpoint.txid !== txid ||
+        utxo.outpoint.index !== evidence.outputIndex
+      ) {
+        return false;
+      }
+      // Exact artifacts never carry covenant bindings. If the node reports one
+      // on the payment output, the merchant did not receive an ordinary coin:
+      // fail now rather than wait for a match that must never be accepted.
+      if (utxo.covenantId !== null) {
+        throw invalidTransaction(
+          "accepted payment output carries a covenant binding",
+        );
+      }
       return (
-        utxo.outpoint.txid === txid &&
-        utxo.outpoint.index === evidence.outputIndex &&
         utxo.amount === evidence.amount &&
         utxo.scriptPublicKey === evidence.scriptPublicKey
       );
@@ -4468,6 +4480,15 @@ export function assertChainTransactionMatchesSafe(
     ) {
       throw invalidTransaction(
         "accepted transaction output script does not match exact artifact",
+      );
+    }
+    // Exact artifacts never carry covenant bindings (parseSafeOutput). A coin
+    // bound to a covenant lineage can stay subject to rules the merchant does
+    // not control, so the accepted transaction must not carry one either,
+    // whatever the indexer reports for the transaction id.
+    if (restOutputCovenant(actual)) {
+      throw invalidTransaction(
+        `accepted transaction output ${index} carries a covenant binding`,
       );
     }
   }
