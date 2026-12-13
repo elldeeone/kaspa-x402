@@ -20,28 +20,78 @@ const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "release-proof-"));
 const records = [];
 let releaseFixture;
 const uploads = [];
+const distTagUpdates = [];
 const published = new Map();
+const postPublishMetadata404s = new Map();
+const postPublishTarball404s = new Map();
+const remainingMetadata404s = new Map();
+const remainingTarball404s = new Map();
+let injected404s = 0;
 let registryFault;
+function consumeInjected404(map, key) {
+  const remaining = map.get(key) ?? 0;
+  if (remaining <= 0) return false;
+  map.set(key, remaining - 1);
+  injected404s += 1;
+  return true;
+}
 const server = http.createServer((request, response) => {
   const name = decodeURIComponent(request.url.slice(1));
   if (request.method === "PUT") {
     let body = ""; request.on("data", b => { body += b; });
     request.on("end", () => {
+      const distTagPut = /^\/-\/package\/([^/]+)\/dist-tags\/([^/]+)$/.exec(request.url);
+      if (distTagPut) {
+        const pkgName = decodeURIComponent(distTagPut[1]), tagName = decodeURIComponent(distTagPut[2]);
+        const entry = published.get(pkgName);
+        if (!entry) { response.writeHead(404, { "content-type": "application/json" }); response.end('{"error":"not_found"}'); return; }
+        const version = JSON.parse(body);
+        entry.doc["dist-tags"] = { ...(entry.doc["dist-tags"] ?? {}), [tagName]: version };
+        distTagUpdates.push({ name: pkgName, tag: tagName, version });
+        response.writeHead(200, { "content-type": "application/json" }); response.end('{"ok":true}');
+        return;
+      }
       const doc = JSON.parse(body), attachment = Object.values(doc._attachments)[0];
       const bytes = Buffer.from(attachment.data, "base64");
       published.set(doc.name, { doc, bytes }); uploads.push({ name: doc.name, sha256: crypto.createHash("sha256").update(bytes).digest("hex") });
+      if (postPublishMetadata404s.has(doc.name)) remainingMetadata404s.set(doc.name, postPublishMetadata404s.get(doc.name));
+      if (postPublishTarball404s.has(doc.name)) remainingTarball404s.set(doc.name, postPublishTarball404s.get(doc.name));
       response.writeHead(201, { "content-type": "application/json" }); response.end('{"ok":true}');
     }); return;
   }
   if (request.method === "GET") {
+    const distTagGet = /^\/-\/package\/([^/]+)\/dist-tags$/.exec(request.url);
+    if (distTagGet) {
+      const entry = published.get(decodeURIComponent(distTagGet[1]));
+      if (entry) { response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(entry.doc["dist-tags"] ?? {})); return; }
+    }
+    const versionGet = /^\/(@[^/]+\/[^/]+)\/([^/]+)$/.exec(request.url);
+    if (versionGet) {
+      const pkgName = decodeURIComponent(versionGet[1]), version = decodeURIComponent(versionGet[2]);
+      const entry = published.get(pkgName);
+      if (entry && Object.hasOwn(entry.doc.versions ?? {}, version)) {
+        if (consumeInjected404(remainingMetadata404s, pkgName)) {
+          response.writeHead(404, { "content-type": "application/json" }); response.end('{"error":"not_found"}'); return;
+        }
+        const versionDoc = structuredClone(entry.doc.versions[version]);
+        if (registryFault === "metadata") versionDoc.dist.integrity = "sha512-WRONG";
+        response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(versionDoc)); return;
+      }
+    }
     const entry = published.get(name);
     if (entry) {
+      if (consumeInjected404(remainingMetadata404s, name)) {
+        response.writeHead(404, { "content-type": "application/json" }); response.end('{"error":"not_found"}'); return;
+      }
       const doc = structuredClone(entry.doc);
       if (registryFault === "metadata") for (const pkg of Object.values(doc.versions)) pkg.dist.integrity = "sha512-WRONG";
       response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(doc)); return;
     }
     for (const value of published.values()) for (const pkg of Object.values(value.doc.versions)) {
       if (new URL(pkg.dist.tarball).pathname === request.url) {
+        if (consumeInjected404(remainingTarball404s, value.doc.name)) {
+          response.writeHead(404, { "content-type": "application/json" }); response.end('{"error":"not_found"}'); return;
+        }
         response.writeHead(200, { "content-type": "application/octet-stream" }); response.end(registryFault === "bytes" ? Buffer.from("SUBSTITUTED_REGISTRY_ARCHIVE") : value.bytes); return;
       }
     }
@@ -199,6 +249,7 @@ try {
     const r = await inspect(copy, crypto.createHash("sha256").update(manifestBytes).digest("hex"));
     assert.notEqual(r.code, 0); assert.match(r.stderr, /missing public export/); return { rejected: true };
   });
+  let baselinePublished;
   await check("publisher uploads only the approved archives without lifecycle execution", async () => {
     const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", releaseFixture.bundle,
       "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
@@ -207,7 +258,122 @@ try {
     const manifest = JSON.parse(fs.readFileSync(path.join(releaseFixture.bundle, "manifest.json")));
     for (const upload of uploads) assert.equal(upload.sha256, manifest.packages.find(p => p.name === upload.name).sha256);
     assert.equal(fs.existsSync(path.join(temporary, "lifecycle-ran")), false);
+    baselinePublished = new Map([...published].map(([k, v]) => [k, { doc: structuredClone(v.doc), bytes: Buffer.from(v.bytes) }]));
     return { approvedArchivesPublished: 4, loopbackOnly: true };
+  });
+  await check("transient registry 404 propagation lag after publish succeeds on retry", async () => {
+    published.clear(); uploads.length = 0; distTagUpdates.length = 0;
+    postPublishMetadata404s.clear(); postPublishTarball404s.clear(); remainingMetadata404s.clear(); remainingTarball404s.clear();
+    injected404s = 0;
+    postPublishMetadata404s.set("@kaspa-x402/core", 4);
+    postPublishTarball404s.set("@kaspa-x402/core", 1);
+    try {
+      const copy = path.join(temporary, "transient-404"); fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+      fs.rmSync(path.join(copy, "publication.json"), { force: true });
+      const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", copy,
+        "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
+        "--registry", registry, "--tag", releaseFixture.tag, "--publish"], temporary, {
+        NODE_AUTH_TOKEN: "LOCAL_PROOF_ONLY",
+        KASPA_X402_PUBLISH_VERIFY_TIMEOUT_MS: "5000",
+        KASPA_X402_PUBLISH_VERIFY_RETRY_DELAY_MS: "20",
+      });
+      assert.equal(r.code, 0, r.stderr);
+      assert.equal(uploads.length, 4);
+      assert.equal(injected404s, 5);
+      const journal = JSON.parse(fs.readFileSync(path.join(copy, "publication.json"), "utf8"));
+      assert.equal(journal.packages.length, 4);
+      assert.ok(journal.packages.every(p => p.uploaded === true && p.verified === true));
+      return { uploaded: 4, retried404s: injected404s };
+    } finally {
+      postPublishMetadata404s.clear(); postPublishTarball404s.clear(); remainingMetadata404s.clear(); remainingTarball404s.clear();
+    }
+  });
+  await check("persistent registry 404 after publish fails closed when retry window expires", async () => {
+    published.clear(); uploads.length = 0; distTagUpdates.length = 0;
+    postPublishMetadata404s.clear(); postPublishTarball404s.clear(); remainingMetadata404s.clear(); remainingTarball404s.clear();
+    injected404s = 0;
+    postPublishMetadata404s.set("@kaspa-x402/core", 100);
+    try {
+      const copy = path.join(temporary, "persistent-404"); fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+      fs.rmSync(path.join(copy, "publication.json"), { force: true });
+      const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", copy,
+        "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
+        "--registry", registry, "--tag", releaseFixture.tag, "--publish"], temporary, {
+        NODE_AUTH_TOKEN: "LOCAL_PROOF_ONLY",
+        KASPA_X402_PUBLISH_VERIFY_TIMEOUT_MS: "120",
+        KASPA_X402_PUBLISH_VERIFY_RETRY_DELAY_MS: "20",
+      });
+      assert.notEqual(r.code, 0);
+      assert.match(r.stderr, /registry verification timed out/);
+      assert.equal(uploads.length, 1, "publication continued after verification timeout");
+      assert.ok(injected404s >= 4);
+      return { timedOutClosed: true, stoppedAfterUpload: 1, retried404s: injected404s };
+    } finally {
+      postPublishMetadata404s.clear(); postPublishTarball404s.clear(); remainingMetadata404s.clear(); remainingTarball404s.clear();
+    }
+  });
+  await check("idempotent resume skips identical already-published packages and publishes the remainder", async () => {
+    published.clear(); uploads.length = 0; distTagUpdates.length = 0;
+    const coreSeed = baselinePublished.get("@kaspa-x402/core");
+    const covenantSeed = baselinePublished.get("@kaspa-x402/covenant");
+    const expectedVersion = Object.keys(coreSeed.doc.versions)[0];
+    published.set("@kaspa-x402/core", { doc: structuredClone(coreSeed.doc), bytes: Buffer.from(coreSeed.bytes) });
+    const staleCovenantDoc = structuredClone(covenantSeed.doc);
+    staleCovenantDoc["dist-tags"][releaseFixture.tag] = "0.0.0-stale";
+    published.set("@kaspa-x402/covenant", { doc: staleCovenantDoc, bytes: Buffer.from(covenantSeed.bytes) });
+    const copy = path.join(temporary, "idempotent-resume"); fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+    fs.rmSync(path.join(copy, "publication.json"), { force: true });
+    const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", copy,
+      "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
+      "--registry", registry, "--tag", releaseFixture.tag, "--publish"], temporary, {
+      NODE_AUTH_TOKEN: "LOCAL_PROOF_ONLY",
+      KASPA_X402_PUBLISH_VERIFY_TIMEOUT_MS: "5000",
+      KASPA_X402_PUBLISH_VERIFY_RETRY_DELAY_MS: "20",
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(uploads.map(u => u.name), ["@kaspa-x402/client", "@kaspa-x402/server"]);
+    assert.deepEqual(distTagUpdates, [{ name: "@kaspa-x402/covenant", tag: releaseFixture.tag, version: expectedVersion }]);
+    const journal = JSON.parse(fs.readFileSync(path.join(copy, "publication.json"), "utf8"));
+    const byName = Object.fromEntries(journal.packages.map(p => [p.name, p]));
+    assert.equal(byName["@kaspa-x402/core"].alreadyPublished, true);
+    assert.equal(byName["@kaspa-x402/core"].uploaded, false);
+    assert.equal(byName["@kaspa-x402/core"].verified, true);
+    assert.equal(byName["@kaspa-x402/core"].distTagUpdated, undefined);
+    assert.equal(byName["@kaspa-x402/covenant"].alreadyPublished, true);
+    assert.equal(byName["@kaspa-x402/covenant"].uploaded, false);
+    assert.equal(byName["@kaspa-x402/covenant"].distTagUpdated, true);
+    assert.equal(byName["@kaspa-x402/covenant"].verified, true);
+    assert.equal(byName["@kaspa-x402/client"].uploaded, true);
+    assert.equal(byName["@kaspa-x402/client"].verified, true);
+    assert.equal(byName["@kaspa-x402/server"].uploaded, true);
+    assert.equal(byName["@kaspa-x402/server"].verified, true);
+    for (const pkgName of ["@kaspa-x402/core", "@kaspa-x402/covenant", "@kaspa-x402/client", "@kaspa-x402/server"]) {
+      assert.equal(published.get(pkgName).doc["dist-tags"][releaseFixture.tag], expectedVersion);
+    }
+    return { resumedPackages: 2, uploadedRemaining: 2, distTagRepaired: "@kaspa-x402/covenant" };
+  });
+  for (const fault of ["metadata", "bytes"]) await check(`already-published package with mismatched ${fault} fails closed`, async () => {
+    published.clear(); uploads.length = 0; distTagUpdates.length = 0; registryFault = fault;
+    try {
+      const coreSeed = baselinePublished.get("@kaspa-x402/core");
+      const staleCoreDoc = structuredClone(coreSeed.doc);
+      staleCoreDoc["dist-tags"][releaseFixture.tag] = "0.0.0-stale";
+      published.set("@kaspa-x402/core", { doc: staleCoreDoc, bytes: Buffer.from(coreSeed.bytes) });
+      const copy = path.join(temporary, `resume-mismatch-${fault}`); fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+      fs.rmSync(path.join(copy, "publication.json"), { force: true });
+      const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", copy,
+        "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
+        "--registry", registry, "--tag", releaseFixture.tag, "--publish"], temporary, { NODE_AUTH_TOKEN: "LOCAL_PROOF_ONLY" });
+      assert.notEqual(r.code, 0);
+      assert.match(r.stderr, fault === "metadata" ? /registry integrity differs/ : /registry bytes differ/);
+      assert.equal(uploads.length, 0, "publication uploaded remaining packages after mismatch");
+      assert.equal(distTagUpdates.length, 0, "dist-tag updated for mismatched already-published package");
+      const journal = JSON.parse(fs.readFileSync(path.join(copy, "publication.json"), "utf8"));
+      assert.equal(journal.packages.length, 1);
+      assert.equal(journal.packages[0].alreadyPublished, true);
+      assert.equal(journal.packages[0].verified, false);
+      return { failedClosed: true, uploads: 0, distTagUpdates: 0 };
+    } finally { registryFault = undefined; }
   });
   for (const fault of ["metadata", "bytes"]) await check(`registry ${fault} substitution is detected after upload`, async () => {
     published.clear(); uploads.length = 0; registryFault = fault;
