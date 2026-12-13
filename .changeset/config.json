@@ -1,0 +1,24 @@
+{
+  "$schema": "https://unpkg.com/@changesets/config@4.1.0/schema.json",
+  "changelog": "@changesets/cli/changelog",
+  "commit": false,
+  "fixed": [
+    [
+      "@kaspa-x402/core",
+      "@kaspa-x402/covenant",
+      "@kaspa-x402/client",
+      "@kaspa-x402/server"
+    ]
+  ],
+  "linked": [],
+  "access": "public",
+  "baseBranch": "main",
+  "updateInternalDependencies": "patch",
+  "ignore": [
+    "@kaspa-x402/adapters",
+    "@kaspa-x402/cli",
+    "@kaspa-x402/facilitator",
+    "@kaspa-x402/demo-gateway",
+    "@kaspa-x402/site"
+  ]
+}

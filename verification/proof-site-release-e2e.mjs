@@ -12,6 +12,7 @@ fs.mkdirSync(path.dirname(out), { recursive: true });
 const presentation = JSON.parse(fs.readFileSync(path.join(root, "site/release.json")));
 const publicationStatus = presentation.publicationStatus;
 const releaseVersion = JSON.parse(fs.readFileSync(new URL('../protocol/packages/core/package.json', import.meta.url))).version;
+const releaseMajor = releaseVersion.split('.')[0];
 const escapedVersion = releaseVersion.replaceAll('.', '\\.');
 assert.ok(["candidate", "published"].includes(publicationStatus));
 const cases = [];
@@ -75,7 +76,8 @@ try {
     });
     await check('release notes are published and linked', async () => {
         const notes = await (await get('/docs/v1-release/')).text();
-        assert.match(notes, new RegExp(`${escapedVersion} release`));
+        assert.match(notes, new RegExp(`<h1[^>]*>${releaseMajor}\\.\\d+\\.\\d+ release</h1>`));
+        assert.match(notes, new RegExp(`<strong>${escapedVersion} (?:released|candidate)</strong>`));
         assert.match(await (await get('/docs/')).text(), /\/docs\/v1-release\//);
         assert.match(home, /\/docs\/v1-release\//);
     });

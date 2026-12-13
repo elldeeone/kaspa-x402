@@ -26,7 +26,7 @@ import {
   type GatewayStateRequest,
   type GatewayStorage,
 } from "../src/state.js";
-import type { GatewayEnv } from "../src/config.js";
+import { GATEWAY_RELEASE_VERSION, type GatewayEnv } from "../src/config.js";
 
 const FUNDING_TX = "88".repeat(32);
 
@@ -59,7 +59,7 @@ const BASE_ENV: Omit<GatewayEnv, "GATEWAY_STATE"> = {
   KASPA_X402_SERVER_PUBLIC_KEY:
     "bee817fbf708b7ad2b12530bcc99e285805ab64faeea22f6d31e2bbcb164edf9",
   KASPA_X402_SITE_BASE_URL: "https://kaspa-x402.org",
-  KASPA_X402_RELEASE_VERSION: "1.0.1",
+  KASPA_X402_RELEASE_VERSION: GATEWAY_RELEASE_VERSION,
   KASPA_X402_GATEWAY_BASE_URL: "https://demo.kaspa-x402.org",
   KASPA_X402_ADMISSION_HMAC_KEY: "test-admission-key-with-at-least-32-bytes",
   KASPA_X402_BOUNDED_PNN_WEBSOCKET_FACTORY: createNodeBoundedPnnWebSocket,

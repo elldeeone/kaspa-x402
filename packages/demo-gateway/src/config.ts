@@ -6,6 +6,11 @@ import {
 } from "@kaspa-x402/core";
 import { createRelayPnnRpcFactory } from "./pnn-relay.js";
 import { trustedNodeUrl, type KaspaPnnClient, type PnnChainTrustMode } from "@kaspa-x402/adapters";
+import demoGatewayPackage from "../package.json";
+
+/** Expected SDK release version pinned by this gateway workspace. */
+export const GATEWAY_RELEASE_VERSION: string =
+  demoGatewayPackage.dependencies["@kaspa-x402/core"];
 
 /** Reference gateway policy, not a universal Kaspa consensus dust constant. */
 export const MIN_REFERENCE_ONCHAIN_OUTPUT_SOMPI = 10_000_000n;
@@ -234,7 +239,7 @@ export function readGatewayConfig(env: GatewayEnv): GatewayConfig {
       "KASPA_X402_SITE_BASE_URL",
     ),
     releaseVersion: releaseVersion(
-      env.KASPA_X402_RELEASE_VERSION ?? "1.0.1",
+      env.KASPA_X402_RELEASE_VERSION ?? GATEWAY_RELEASE_VERSION,
     ),
     gatewayBaseUrl: baseUrl(
       env.KASPA_X402_GATEWAY_BASE_URL ?? "https://demo.kaspa-x402.org",
@@ -282,9 +287,9 @@ function hashChainOrigin(value: string): string {
 
 function releaseVersion(value: string): string {
   const normalized = value.trim();
-  if (normalized !== "1.0.1") {
+  if (normalized !== GATEWAY_RELEASE_VERSION) {
     throw new Error(
-      "KASPA_X402_RELEASE_VERSION must be 1.0.1",
+      `KASPA_X402_RELEASE_VERSION must be ${GATEWAY_RELEASE_VERSION}`,
     );
   }
   return normalized;
