@@ -24,7 +24,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@kaspa-x402/core": "1.0.1",
-    "@kaspa-x402/server": "1.0.1"
+    "@kaspa-x402/core": "1.0.2",
+    "@kaspa-x402/server": "1.0.2"
   }
 }
