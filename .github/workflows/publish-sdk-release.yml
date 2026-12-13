@@ -30,14 +30,23 @@ jobs:
     if: github.ref == 'refs/heads/main'
     environment: npm-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     steps:
-      # Run the reviewed publisher from main, never candidate build code with a token.
+      # Run the reviewed publisher from main, never candidate build code with publication credentials.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .node-version
+      - name: Install pinned npm CLI for OIDC Trusted Publishing
+        run: |
+          env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN npm install -g --ignore-scripts --no-audit --no-fund npm@11.21.3
+          test "$(npm --version)" = "11.21.3"
+          env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN node --input-type=module -e 'import assert from "node:assert/strict"; import { run } from "./protocol/scripts/sdk-release-artifacts.mjs"; assert.equal(run("npm", ["--version"], process.cwd(), { HOME: process.env.HOME, PATH: process.env.PATH }).trim(), "11.21.3");'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: sdk-release-bundle
@@ -49,10 +58,9 @@ jobs:
           RELEASE_REVISION: ${{ inputs.revision }}
           RELEASE_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: node protocol/scripts/publish-sdk-release.mjs --bundle approved-sdk --revision "$RELEASE_REVISION" --manifest-sha256 "$RELEASE_MANIFEST_SHA256" --tag "$RELEASE_TAG"
+        run: env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN node protocol/scripts/publish-sdk-release.mjs --bundle approved-sdk --revision "$RELEASE_REVISION" --manifest-sha256 "$RELEASE_MANIFEST_SHA256" --tag "$RELEASE_TAG"
       - name: Publish exact approved archives and verify registry bytes
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_PUBLISH_TOKEN }}
           RELEASE_REVISION: ${{ inputs.revision }}
           RELEASE_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           RELEASE_TAG: ${{ inputs.tag }}

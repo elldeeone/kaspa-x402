@@ -4,8 +4,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { argumentsFor, verifyBundle, cleanEnvironment, run, MAX_TARBALL_BYTES, sha256, integrity } from "./sdk-release-artifacts.mjs";
 
+export const DEFAULT_VERIFY_TIMEOUT_MS = 180_000;
+export const GITHUB_OIDC_ENV_ALLOWLIST = Object.freeze([
+  "ACTIONS_ID_TOKEN_REQUEST_URL",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  "GITHUB_ACTIONS",
+  "GITHUB_REPOSITORY",
+  "GITHUB_REPOSITORY_ID",
+  "GITHUB_REPOSITORY_OWNER_ID",
+  "GITHUB_SHA",
+  "GITHUB_REF",
+  "GITHUB_WORKFLOW_REF",
+  "GITHUB_WORKFLOW_SHA",
+  "GITHUB_RUN_ID",
+  "GITHUB_RUN_ATTEMPT",
+  "GITHUB_SERVER_URL",
+  "GITHUB_EVENT_NAME",
+  "RUNNER_ENVIRONMENT",
+]);
+
+const PUBLIC_NPM_REGISTRY_ORIGIN = "https://registry.npmjs.org";
 const REQUEST_TIMEOUT_MS = 30_000;
 const TRANSIENT_FETCH_ERROR_CODES = new Set([
   "ECONNRESET",
@@ -65,6 +86,63 @@ async function readBoundedBytes(response, maxBytes, tooLargeMessage) {
   return Buffer.concat(chunks);
 }
 
+export function resolvePublishAuthMode(sourceEnv = process.env) {
+  const hasAuthToken = Boolean(sourceEnv.NODE_AUTH_TOKEN);
+  const hasOidcEnv = Boolean(
+    sourceEnv.ACTIONS_ID_TOKEN_REQUEST_URL && sourceEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+  );
+  if (hasAuthToken) return "token";
+  if (hasOidcEnv) return "oidc";
+  throw new Error(
+    "NODE_AUTH_TOKEN or GitHub Actions OIDC environment (ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN) is required only for the isolated publication step",
+  );
+}
+
+export function preparePublishEnvironment(home, registry, sourceEnv = process.env) {
+  const authMode = resolvePublishAuthMode(sourceEnv);
+  const env = cleanEnvironment(home);
+  env.NPM_CONFIG_REGISTRY = registry.href;
+  if (authMode === "token") {
+    env.NODE_AUTH_TOKEN = sourceEnv.NODE_AUTH_TOKEN;
+    fs.writeFileSync(env.NPM_CONFIG_USERCONFIG, `//${registry.host}/:_authToken=\${NODE_AUTH_TOKEN}\n`, { mode: 0o600 });
+  } else {
+    for (const name of GITHUB_OIDC_ENV_ALLOWLIST) {
+      if (sourceEnv[name]) env[name] = sourceEnv[name];
+    }
+  }
+  return { authMode, env };
+}
+
+export function shouldEnableProvenance(registry, authMode, revision, sourceEnv = process.env) {
+  return (
+    authMode === "oidc" &&
+    registry.origin === PUBLIC_NPM_REGISTRY_ORIGIN &&
+    typeof revision === "string" &&
+    /^[0-9a-f]{40}$/.test(revision) &&
+    sourceEnv.GITHUB_SHA === revision
+  );
+}
+
+export function buildPublishArgs(tarballPath, tag, registry, authMode, { provenance = false } = {}) {
+  const publishArgs = [
+    "publish",
+    tarballPath,
+    "--ignore-scripts",
+    "--workspaces=false",
+    "--access",
+    "public",
+    "--tag",
+    tag,
+    "--registry",
+    registry.href,
+  ];
+  if (authMode === "oidc") {
+    publishArgs.push(provenance ? "--provenance" : "--provenance=false");
+  }
+  return publishArgs;
+}
+
+async function main() {
 const args = argumentsFor(process.argv.slice(2), ["--bundle", "--revision", "--manifest-sha256", "--registry", "--tag"], ["--publish"]);
 if (!args["--bundle"]) throw new Error("--bundle is required");
 const bundle = path.resolve(args["--bundle"] ?? "");
@@ -77,8 +155,9 @@ if (!/^[a-z][a-z0-9-]*$/.test(tag) || captured.some(p => p.manifest.publishConfi
 if (!args["--publish"]) {
   console.log(JSON.stringify({ ok: true, publicationRequested: false, revision: receipt.revision, packages: captured.length }));
 } else {
-  if (!process.env.NODE_AUTH_TOKEN) throw new Error("NODE_AUTH_TOKEN is required only for the isolated publication step");
-  const verifyTimeoutMs = positiveIntEnv("KASPA_X402_PUBLISH_VERIFY_TIMEOUT_MS", 90_000, 300_000);
+  const authMode = resolvePublishAuthMode(process.env);
+  const provenance = shouldEnableProvenance(registry, authMode, receipt.revision, process.env);
+  const verifyTimeoutMs = positiveIntEnv("KASPA_X402_PUBLISH_VERIFY_TIMEOUT_MS", DEFAULT_VERIFY_TIMEOUT_MS, 300_000);
   const retryDelayMs = positiveIntEnv("KASPA_X402_PUBLISH_VERIFY_RETRY_DELAY_MS", 1_000, 30_000);
   const maxRetryDelayMs = Math.max(retryDelayMs, Math.min(5_000, retryDelayMs * 5));
 
@@ -270,6 +349,9 @@ if (!args["--publish"]) {
   async function ensureDistTag(pkg, deadline, temporary, env) {
     const current = await withTransientRetry(() => readDistTag(pkg), deadline);
     if (current === pkg.version) return false;
+    if (authMode === "oidc") {
+      throw new Error(`registry dist-tag ${tag} for ${pkg.name} points to ${current ?? "<unset>"}, expected ${pkg.version}; npm dist-tag add does not support OIDC and requires NODE_AUTH_TOKEN`);
+    }
     run("npm", ["dist-tag", "add", `${pkg.name}@${pkg.version}`, tag, "--registry", registry.href, "--workspaces=false"], temporary, env);
     let delay = retryDelayMs;
     for (;;) {
@@ -293,7 +375,7 @@ if (!args["--publish"]) {
   }
 
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-release-publish-"));
-  const status = { revision: receipt.revision, manifestSha256: args["--manifest-sha256"], registry: registry.href, tag, packages: [] };
+  const status = { revision: receipt.revision, manifestSha256: args["--manifest-sha256"], registry: registry.href, tag, authMode, provenance, packages: [] };
   let journal;
   function recordStatus() {
     const bytes = Buffer.from(JSON.stringify(status, null, 2) + "\n");
@@ -307,10 +389,7 @@ if (!args["--publish"]) {
     // publication record or follow a substituted output symlink.
     journal = fs.openSync(path.join(bundle, "publication.json"), "wx", 0o600);
     recordStatus();
-    const env = cleanEnvironment(path.join(temporary, "home"));
-    env.NODE_AUTH_TOKEN = process.env.NODE_AUTH_TOKEN;
-    env.NPM_CONFIG_REGISTRY = registry.href;
-    fs.writeFileSync(env.NPM_CONFIG_USERCONFIG, `//${registry.host}/:_authToken=\${NODE_AUTH_TOKEN}\n`, { mode: 0o600 });
+    const { env } = preparePublishEnvironment(path.join(temporary, "home"), registry, process.env);
     // Capture and verify every input before npm runs. Never reread mutable bundle
     // paths or execute the candidate's source/build/lifecycle with credentials.
     for (const pkg of captured) fs.writeFileSync(path.join(temporary, pkg.filename), pkg.bytes, { flag: "wx", mode: 0o600 });
@@ -324,7 +403,7 @@ if (!args["--publish"]) {
       }
       let publishConflict = false;
       try {
-        run("npm", ["publish", path.join(temporary, pkg.filename), "--ignore-scripts", "--workspaces=false", "--access", "public", "--tag", tag, "--registry", registry.href], temporary, env);
+        run("npm", buildPublishArgs(path.join(temporary, pkg.filename), tag, registry, authMode, { provenance }), temporary, env);
       } catch (error) {
         if (!isPublishConflictError(error)) throw error;
         publishConflict = true;
@@ -344,6 +423,11 @@ if (!args["--publish"]) {
       status.packages.at(-1).verified = true;
       recordStatus();
     }
-    console.log(JSON.stringify({ ok: true, registryVerified: true, revision: receipt.revision, packages: status.packages }));
+    console.log(JSON.stringify({ ok: true, registryVerified: true, authMode, provenance, revision: receipt.revision, packages: status.packages }));
   } finally { if (journal !== undefined) fs.closeSync(journal); fs.rmSync(temporary, { recursive: true, force: true }); }
+}
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }

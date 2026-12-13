@@ -171,19 +171,28 @@ The example uses the stable `latest` tag. Use `--tag rc` only for a
 release-candidate bundle whose approved manifests specify `rc`.
 
 The publisher validates without uploading by default. An explicit `--publish`
-and `NODE_AUTH_TOKEN` enable publication. It captures and validates every archive
-before npm runs, publishes private copies with scripts/workspaces disabled, then
-checks registry integrity and downloads the registry bytes to compare their
-digests. The npm dist-tag must match the approved package configuration. Registry
-URLs require HTTPS; HTTP at `127.0.0.1` exists only for the repeatable E2E proof.
+plus either GitHub Actions OIDC (`ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN`) or an explicit `NODE_AUTH_TOKEN` (for
+loopback proofs and emergency manual runs) enable publication. It captures and
+validates every archive before npm runs, publishes private copies with
+scripts/workspaces disabled (passing `--provenance` in OIDC mode on
+`https://registry.npmjs.org/` when `GITHUB_SHA` matches the approved revision,
+and `--provenance=false` otherwise so provenance never attests a mismatched
+commit), then checks registry integrity and downloads the
+registry bytes to compare their digests. The npm dist-tag must match the
+approved package configuration. Registry URLs require HTTPS; HTTP at
+`127.0.0.1` exists only for the repeatable E2E proof.
 
 The manual `publish-sdk-release` workflow runs the reviewed publisher from main
-and downloads an existing bundle by CI run ID; it never rebuilds with credentials.
-Before use, configure the `npm-release` environment with required reviewers and
-an environment-scoped `NPM_PUBLISH_TOKEN`. Those repository settings are separate
-from this workflow file and are not established by naming an environment. The
-workflow passes that secret only to the final publisher step and retains the
-publication journal. It is not triggered automatically by pushes or PRs.
+and downloads an existing bundle by CI run ID; it never rebuilds with
+credentials. Before use, configure the `npm-release` environment with required
+reviewers and configure npm Trusted Publishing for `publish-sdk-release.yml` on
+each public package (zero long-lived npm tokens). Those repository and npm
+settings are separate from this workflow file and are not established by naming
+an environment. The workflow installs a pinned npm CLI with OIDC support,
+validates the bundle without OIDC request tokens, publishes only in the final
+isolated step, and retains the publication journal. It is not triggered
+automatically by pushes or PRs.
 
 Keep the bundle directory private and writable by the release operator. The
 publisher creates a new `publication.json` before uploading and never overwrites
