@@ -41,7 +41,9 @@ export function run(command, argv, cwd, env, timeout = 300000) {
     shell: false });
   if (result.error || result.status !== 0) {
     let message = `${command} ${argv[0]} failed: ${result.error?.message ?? result.stderr ?? result.status}`;
-    if (env.NODE_AUTH_TOKEN) message = message.replaceAll(env.NODE_AUTH_TOKEN, "<redacted>");
+    for (const secret of [env?.NODE_AUTH_TOKEN, env?.ACTIONS_ID_TOKEN_REQUEST_TOKEN]) {
+      if (secret) message = message.replaceAll(secret, "<redacted>");
+    }
     throw new Error(message);
   }
   return result.stdout;

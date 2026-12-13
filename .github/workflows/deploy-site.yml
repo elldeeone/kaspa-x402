@@ -48,3 +48,28 @@ jobs:
             -F force=false \
             --jq '.object.sha')"
           echo "refs/heads/site-release now points to ${updated_sha}"
+      - name: Trigger Cloudflare Pages deploy hook
+        env:
+          CLOUDFLARE_PAGES_DEPLOY_HOOK: ${{ secrets.CLOUDFLARE_PAGES_DEPLOY_HOOK }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_PAGES_DEPLOY_HOOK:-}" ]; then
+            echo "CLOUDFLARE_PAGES_DEPLOY_HOOK secret is not configured. Set it in GitHub repository secrets so kaspa-x402.org deploys on release." >&2
+            exit 1
+          fi
+          case "${CLOUDFLARE_PAGES_DEPLOY_HOOK}" in
+            https://*)
+              case "${CLOUDFLARE_PAGES_DEPLOY_HOOK}" in
+                *[[:space:]]*)
+                  echo "CLOUDFLARE_PAGES_DEPLOY_HOOK must not contain whitespace." >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "CLOUDFLARE_PAGES_DEPLOY_HOOK must be an https:// URL." >&2
+              exit 1
+              ;;
+          esac
+          curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 30 -o /dev/null -X POST -- "${CLOUDFLARE_PAGES_DEPLOY_HOOK}"
+          echo "Triggered Cloudflare Pages deploy hook for refs/heads/site-release."

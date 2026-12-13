@@ -9,6 +9,13 @@ import zlib from "node:zlib";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { normalizeNpmPackOutput } from "./npm-pack-output.mjs";
+import {
+  DEFAULT_VERIFY_TIMEOUT_MS,
+  GITHUB_OIDC_ENV_ALLOWLIST,
+  resolvePublishAuthMode,
+  preparePublishEnvironment,
+  buildPublishArgs,
+} from "./publish-sdk-release.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -21,6 +28,13 @@ const records = [];
 let releaseFixture;
 const uploads = [];
 const distTagUpdates = [];
+const oidcTokenRequests = [];
+const oidcTokenExchanges = [];
+const mockOidcJwt = [
+  Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url"),
+  Buffer.from(JSON.stringify({ sub: "repo:elldeeone/kaspa-x402:environment:npm-release", repository_visibility: "private" })).toString("base64url"),
+  "local-proof-signature",
+].join(".");
 const published = new Map();
 const postPublishMetadata404s = new Map();
 const postPublishTarball404s = new Map();
@@ -30,6 +44,7 @@ const remainingTarball404s = new Map();
 let injected404s = 0;
 let conflict403s = 0;
 let registryFault;
+let expectedUploadAuth;
 function shouldInjectMetadata404(key) {
   if (hideMetadataUntilConflict.has(key)) { injected404s += 1; return true; }
   return consumeInjected404(remainingMetadata404s, key);
@@ -42,10 +57,42 @@ function consumeInjected404(map, key) {
   return true;
 }
 const server = http.createServer((request, response) => {
+  const reqUrl = new URL(request.url, "http://127.0.0.1");
   const name = decodeURIComponent(request.url.slice(1));
+  if (request.method === "GET" && reqUrl.pathname === "/_oidc/token") {
+    if (request.headers.authorization !== "Bearer LOCAL_OIDC_REQUEST_TOKEN") {
+      response.writeHead(401, { "content-type": "application/json" });
+      response.end('{"error":"unauthorized_oidc_request"}');
+      return;
+    }
+    oidcTokenRequests.push({ audience: reqUrl.searchParams.get("audience") });
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ value: mockOidcJwt }));
+    return;
+  }
+  if (request.method === "POST") {
+    const exchangeMatch = /^\/-\/npm\/v1\/oidc\/token\/exchange\/package\/(.+)$/.exec(reqUrl.pathname);
+    if (exchangeMatch) {
+      request.resume();
+      if (request.headers.authorization !== `Bearer ${mockOidcJwt}`) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end('{"error":"invalid_oidc_jwt"}');
+        return;
+      }
+      oidcTokenExchanges.push({ packageName: decodeURIComponent(exchangeMatch[1]) });
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ token: "LOCAL_OIDC_EXCHANGED_TOKEN" }));
+      return;
+    }
+  }
   if (request.method === "PUT") {
     let body = ""; request.on("data", b => { body += b; });
     request.on("end", () => {
+      if (expectedUploadAuth && request.headers.authorization !== expectedUploadAuth) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end('{"error":"unauthorized_upload"}');
+        return;
+      }
       const distTagPut = /^\/-\/package\/([^/]+)\/dist-tags\/([^/]+)$/.exec(request.url);
       if (distTagPut) {
         const pkgName = decodeURIComponent(distTagPut[1]), tagName = decodeURIComponent(distTagPut[2]);
@@ -493,6 +540,136 @@ try {
     assert.notEqual(r.code, 0); assert.equal(uploads.length, 0);
     assert.equal(fs.readFileSync(path.join(copy, "publication.json"), "utf8"), "PRIOR_APPROVAL_RECORD");
     return { priorJournalRetained: true, uploads: 0 };
+  });
+  await check("publisher fails closed when neither NODE_AUTH_TOKEN nor OIDC env vars are present", async () => {
+    published.clear(); uploads.length = 0;
+    const cases = [
+      { label: "none", extra: {} },
+      { label: "oidc-url-only", extra: { ACTIONS_ID_TOKEN_REQUEST_URL: `${registry}_oidc/token` } },
+      { label: "oidc-token-only", extra: { ACTIONS_ID_TOKEN_REQUEST_TOKEN: "LOCAL_OIDC_REQUEST_TOKEN" } },
+    ];
+    for (const c of cases) {
+      const copy = path.join(temporary, `no-auth-${c.label}`);
+      fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+      fs.rmSync(path.join(copy, "publication.json"), { force: true });
+      const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", copy,
+        "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
+        "--registry", registry, "--tag", releaseFixture.tag, "--publish"], temporary, c.extra);
+      assert.notEqual(r.code, 0, `${c.label} unexpectedly succeeded without credentials`);
+      assert.match(r.stderr, /NODE_AUTH_TOKEN or GitHub Actions OIDC environment/);
+      assert.equal(uploads.length, 0, `${c.label} attempted an upload`);
+      assert.equal(fs.existsSync(path.join(copy, "publication.json")), false, `${c.label} created a journal before auth check`);
+    }
+    return { rejectedCases: cases.map(c => c.label), uploads: 0 };
+  });
+  await check("OIDC mode detects GitHub OIDC, forwards only allowlisted env vars, omits _authToken, and passes --provenance", async () => {
+    assert.equal(DEFAULT_VERIFY_TIMEOUT_MS, 180_000);
+    const oidcSourceEnv = {
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/request",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "OIDC_REQ_TOKEN_VALUE",
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "elldeeone/kaspa-x402",
+      GITHUB_REPOSITORY_ID: "123456",
+      GITHUB_REPOSITORY_OWNER_ID: "654321",
+      GITHUB_SHA: "a".repeat(40),
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_WORKFLOW_REF: "elldeeone/kaspa-x402/.github/workflows/publish-sdk-release.yml@refs/heads/main",
+      GITHUB_WORKFLOW_SHA: "b".repeat(40),
+      GITHUB_RUN_ID: "987654321",
+      GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_SERVER_URL: "https://github.com",
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      RUNNER_ENVIRONMENT: "github-hosted",
+      // Non-allowlisted secrets/overrides that must never be forwarded.
+      GITHUB_TOKEN: "SHOULD_NOT_BE_FORWARDED",
+      NPM_TOKEN: "SHOULD_NOT_BE_FORWARDED",
+      NODE_OPTIONS: "--require=evil.js",
+      CLOUDFLARE_PAGES_DEPLOY_HOOK: "https://api.cloudflare.com/secret-hook",
+    };
+    assert.equal(resolvePublishAuthMode(oidcSourceEnv), "oidc");
+    assert.equal(resolvePublishAuthMode({ ...oidcSourceEnv, NODE_AUTH_TOKEN: "EXPLICIT_TOKEN" }), "token");
+    assert.throws(() => resolvePublishAuthMode({}), /NODE_AUTH_TOKEN or GitHub Actions OIDC/);
+
+    const publicRegistry = new URL("https://registry.npmjs.org/");
+    const oidcHome = path.join(temporary, "oidc-env-home");
+    const oidcPrepared = preparePublishEnvironment(oidcHome, publicRegistry, oidcSourceEnv);
+    assert.equal(oidcPrepared.authMode, "oidc");
+    assert.equal(oidcPrepared.env.NODE_AUTH_TOKEN, undefined);
+    for (const key of GITHUB_OIDC_ENV_ALLOWLIST) {
+      assert.equal(oidcPrepared.env[key], oidcSourceEnv[key], `missing allowlisted OIDC env var: ${key}`);
+    }
+    for (const forbidden of ["GITHUB_TOKEN", "NPM_TOKEN", "NODE_OPTIONS", "CLOUDFLARE_PAGES_DEPLOY_HOOK"]) {
+      assert.equal(oidcPrepared.env[forbidden], undefined, `leaked non-allowlisted env var: ${forbidden}`);
+    }
+    assert.equal(fs.readFileSync(oidcPrepared.env.NPM_CONFIG_USERCONFIG, "utf8"), "");
+
+    const tokenHome = path.join(temporary, "token-env-home");
+    const tokenPrepared = preparePublishEnvironment(tokenHome, publicRegistry, { ...oidcSourceEnv, NODE_AUTH_TOKEN: "EXPLICIT_TOKEN" });
+    assert.equal(tokenPrepared.authMode, "token");
+    assert.equal(tokenPrepared.env.NODE_AUTH_TOKEN, "EXPLICIT_TOKEN");
+    for (const key of GITHUB_OIDC_ENV_ALLOWLIST) {
+      assert.equal(tokenPrepared.env[key], undefined, `OIDC env var should not be forwarded in token mode: ${key}`);
+    }
+    assert.equal(fs.readFileSync(tokenPrepared.env.NPM_CONFIG_USERCONFIG, "utf8"), "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n");
+
+    const oidcPublicArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", publicRegistry, "oidc");
+    assert.ok(oidcPublicArgs.includes("--provenance"), "OIDC public npm publish must pass --provenance");
+    const tokenPublicArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", publicRegistry, "token");
+    assert.equal(tokenPublicArgs.includes("--provenance"), false, "token mode should not force --provenance");
+    const oidcLoopbackArgs = buildPublishArgs("/tmp/pkg.tgz", "latest", new URL(registry), "oidc");
+    assert.equal(oidcLoopbackArgs.includes("--provenance"), false, "loopback proof registry should not invoke public Sigstore");
+
+    return {
+      defaultVerifyTimeoutMs: DEFAULT_VERIFY_TIMEOUT_MS,
+      allowlistedVars: GITHUB_OIDC_ENV_ALLOWLIST.length,
+      oidcNpmrcEmpty: true,
+      provenancePassedForPublicNpm: true,
+    };
+  });
+  await check("OIDC publication uploads approved archives without NODE_AUTH_TOKEN or _authToken", async () => {
+    published.clear(); uploads.length = 0; distTagUpdates.length = 0;
+    oidcTokenRequests.length = 0; oidcTokenExchanges.length = 0;
+    const npmCliPath = [
+      path.join(path.dirname(process.execPath), "node_modules/npm/bin/npm-cli.js"),
+      path.resolve(path.dirname(process.execPath), "../lib/node_modules/npm/bin/npm-cli.js"),
+    ].find(f => fs.existsSync(f));
+    const hostNpmSupportsOidc = Boolean(npmCliPath && fs.existsSync(path.resolve(path.dirname(npmCliPath), "../lib/utils/oidc.js")));
+    const copy = path.join(temporary, "oidc-loopback-publish");
+    fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+    fs.rmSync(path.join(copy, "publication.json"), { force: true });
+    expectedUploadAuth = "Bearer LOCAL_OIDC_EXCHANGED_TOKEN";
+    try {
+      const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", copy,
+        "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
+        "--registry", registry, "--tag", releaseFixture.tag, "--publish"], temporary, {
+        GITHUB_ACTIONS: "true",
+        ACTIONS_ID_TOKEN_REQUEST_URL: `${registry}_oidc/token`,
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "LOCAL_OIDC_REQUEST_TOKEN",
+        GITHUB_TOKEN: "CANARY_SECRET_SHOULD_NOT_BE_USED",
+        KASPA_X402_PUBLISH_VERIFY_TIMEOUT_MS: "5000",
+        KASPA_X402_PUBLISH_VERIFY_RETRY_DELAY_MS: "20",
+      });
+      if (hostNpmSupportsOidc) {
+        assert.equal(r.code, 0, r.stderr);
+        assert.equal(uploads.length, 4);
+        assert.equal(oidcTokenRequests.length, 4);
+        assert.ok(oidcTokenRequests.every(req => req.audience === "npm:127.0.0.1"));
+        assert.equal(oidcTokenExchanges.length, 4);
+        const journal = JSON.parse(fs.readFileSync(path.join(copy, "publication.json"), "utf8"));
+        assert.equal(journal.authMode, "oidc");
+        assert.equal(journal.packages.length, 4);
+        assert.ok(journal.packages.every(p => p.uploaded === true && p.verified === true));
+        return { hostNpmSupportsOidc: true, uploaded: 4, oidcExchanges: oidcTokenExchanges.length };
+      }
+      assert.notEqual(r.code, 0);
+      assert.doesNotMatch(r.stderr, /NODE_AUTH_TOKEN or GitHub Actions OIDC/);
+      assert.doesNotMatch(r.stderr, /LOCAL_OIDC_REQUEST_TOKEN/);
+      assert.match(r.stderr, /ENEEDAUTH|logged in/i);
+      assert.equal(uploads.length, 0);
+      return { hostNpmSupportsOidc: false, oidcModeAcceptedWithoutToken: true, npmFailedClosedWithoutOidcSupport: true };
+    } finally {
+      expectedUploadAuth = undefined;
+    }
   });
 } finally {
   await new Promise(resolve => server.close(resolve));
