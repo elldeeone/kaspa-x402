@@ -69,7 +69,7 @@ Cloudflare Pages configuration:
 
 - build command: `npm run site:deploy:check`
 - output directory: `site/dist`
-- production branch: `main`
+- production branch: `site-release` (fast-forwarded on published GitHub Releases by `.github/workflows/deploy-site.yml`)
 - Node.js version: pinned by repository `.node-version`
 - custom domains: `kaspa-x402.org`, `www.kaspa-x402.org`
 

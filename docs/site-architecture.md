@@ -90,7 +90,7 @@ publication.
 The first deployment target is Cloudflare Pages with a static build only. The
 Pages project should use:
 
-- production branch: `main`;
+- production branch: `site-release` (fast-forwarded on published GitHub Releases by `.github/workflows/deploy-site.yml`);
 - build command: `npm run site:deploy:check`;
 - output directory: `site/dist`;
 - Node.js version: repository `.node-version`;
