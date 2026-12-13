@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   deploy-site:
@@ -19,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -28,8 +29,22 @@ jobs:
         run: npm ci
       - name: Build and verify site
         run: npm run site:deploy:check
-      - name: Deploy site to Cloudflare Pages
+      - name: Advance site-release branch
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --no-install wrangler pages deploy site/dist --project-name kaspa-x402-standards-git --branch main --commit-hash "$GITHUB_SHA" --commit-dirty=false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          target_sha="$(git rev-parse --verify HEAD^{commit})"
+          current_sha="$(gh api "/repos/${GITHUB_REPOSITORY}/git/ref/heads/site-release" --jq '.object.sha')"
+          if [ "${current_sha}" = "${target_sha}" ]; then
+            echo "refs/heads/site-release is already at ${target_sha}"
+            exit 0
+          fi
+          echo "Advancing refs/heads/site-release from ${current_sha} to ${target_sha}"
+          updated_sha="$(gh api \
+            --method PATCH \
+            "/repos/${GITHUB_REPOSITORY}/git/refs/heads/site-release" \
+            -f sha="${target_sha}" \
+            -F force=false \
+            --jq '.object.sha')"
+          echo "refs/heads/site-release now points to ${updated_sha}"
