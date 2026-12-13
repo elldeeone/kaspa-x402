@@ -43,6 +43,11 @@ function isTransientNetworkError(error) {
   return typeof code === "string" && TRANSIENT_FETCH_ERROR_CODES.has(code);
 }
 
+function isPublishConflictError(error) {
+  const message = String(error?.message ?? "");
+  return /cannot publish over the previously published versions|EPUBLISHCONFLICT|\bE409\b|\b409\s+Conflict\b/i.test(message);
+}
+
 async function readBoundedBytes(response, maxBytes, tooLargeMessage) {
   const declaredLength = response.headers.get("content-length");
   if (declaredLength !== null && /^\d+$/.test(declaredLength) && BigInt(declaredLength) > BigInt(maxBytes)) {
@@ -279,6 +284,14 @@ if (!args["--publish"]) {
     }
   }
 
+  async function verifyAlreadyPublishedPackage(pkg, dist, temporary, env) {
+    await verifyPackageDistAndTarball(pkg, dist, Date.now() + verifyTimeoutMs);
+    const distTagUpdated = await ensureDistTag(pkg, Date.now() + verifyTimeoutMs, temporary, env);
+    if (distTagUpdated) status.packages.at(-1).distTagUpdated = true;
+    status.packages.at(-1).verified = true;
+    recordStatus();
+  }
+
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-release-publish-"));
   const status = { revision: receipt.revision, manifestSha256: args["--manifest-sha256"], registry: registry.href, tag, packages: [] };
   let journal;
@@ -306,14 +319,23 @@ if (!args["--publish"]) {
       if (existing.exists) {
         status.packages.push({ name: pkg.name, version: pkg.version, uploaded: false, alreadyPublished: true, verified: false });
         recordStatus();
-        await verifyPackageDistAndTarball(pkg, existing.dist, Date.now() + verifyTimeoutMs);
-        const distTagUpdated = await ensureDistTag(pkg, Date.now() + verifyTimeoutMs, temporary, env);
-        if (distTagUpdated) status.packages.at(-1).distTagUpdated = true;
-        status.packages.at(-1).verified = true;
-        recordStatus();
+        await verifyAlreadyPublishedPackage(pkg, existing.dist, temporary, env);
         continue;
       }
-      run("npm", ["publish", path.join(temporary, pkg.filename), "--ignore-scripts", "--workspaces=false", "--access", "public", "--tag", tag, "--registry", registry.href], temporary, env);
+      let publishConflict = false;
+      try {
+        run("npm", ["publish", path.join(temporary, pkg.filename), "--ignore-scripts", "--workspaces=false", "--access", "public", "--tag", tag, "--registry", registry.href], temporary, env);
+      } catch (error) {
+        if (!isPublishConflictError(error)) throw error;
+        publishConflict = true;
+      }
+      if (publishConflict) {
+        status.packages.push({ name: pkg.name, version: pkg.version, uploaded: false, alreadyPublished: true, verified: false });
+        recordStatus();
+        const published = await waitForPublishedVersion(pkg, Date.now() + verifyTimeoutMs);
+        await verifyAlreadyPublishedPackage(pkg, published.dist, temporary, env);
+        continue;
+      }
       status.packages.push({ name: pkg.name, version: pkg.version, uploaded: true, verified: false });
       recordStatus();
       const verifyDeadline = Date.now() + verifyTimeoutMs;

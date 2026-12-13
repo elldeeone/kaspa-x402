@@ -24,10 +24,16 @@ const distTagUpdates = [];
 const published = new Map();
 const postPublishMetadata404s = new Map();
 const postPublishTarball404s = new Map();
+const hideMetadataUntilConflict = new Map();
 const remainingMetadata404s = new Map();
 const remainingTarball404s = new Map();
 let injected404s = 0;
+let conflict403s = 0;
 let registryFault;
+function shouldInjectMetadata404(key) {
+  if (hideMetadataUntilConflict.has(key)) { injected404s += 1; return true; }
+  return consumeInjected404(remainingMetadata404s, key);
+}
 function consumeInjected404(map, key) {
   const remaining = map.get(key) ?? 0;
   if (remaining <= 0) return false;
@@ -52,6 +58,19 @@ const server = http.createServer((request, response) => {
         return;
       }
       const doc = JSON.parse(body), attachment = Object.values(doc._attachments)[0];
+      const existing = published.get(doc.name);
+      const duplicateVersion = Object.keys(doc.versions ?? {}).find(v => Object.hasOwn(existing?.doc?.versions ?? {}, v));
+      if (duplicateVersion) {
+        conflict403s += 1;
+        if (hideMetadataUntilConflict.has(doc.name)) {
+          const postConflict404s = hideMetadataUntilConflict.get(doc.name);
+          hideMetadataUntilConflict.delete(doc.name);
+          if (postConflict404s > 0) remainingMetadata404s.set(doc.name, postConflict404s);
+        }
+        response.writeHead(403, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: `You cannot publish over the previously published versions: ${duplicateVersion}.` }));
+        return;
+      }
       const bytes = Buffer.from(attachment.data, "base64");
       published.set(doc.name, { doc, bytes }); uploads.push({ name: doc.name, sha256: crypto.createHash("sha256").update(bytes).digest("hex") });
       if (postPublishMetadata404s.has(doc.name)) remainingMetadata404s.set(doc.name, postPublishMetadata404s.get(doc.name));
@@ -70,7 +89,7 @@ const server = http.createServer((request, response) => {
       const pkgName = decodeURIComponent(versionGet[1]), version = decodeURIComponent(versionGet[2]);
       const entry = published.get(pkgName);
       if (entry && Object.hasOwn(entry.doc.versions ?? {}, version)) {
-        if (consumeInjected404(remainingMetadata404s, pkgName)) {
+        if (shouldInjectMetadata404(pkgName)) {
           response.writeHead(404, { "content-type": "application/json" }); response.end('{"error":"not_found"}'); return;
         }
         const versionDoc = structuredClone(entry.doc.versions[version]);
@@ -80,7 +99,7 @@ const server = http.createServer((request, response) => {
     }
     const entry = published.get(name);
     if (entry) {
-      if (consumeInjected404(remainingMetadata404s, name)) {
+      if (shouldInjectMetadata404(name)) {
         response.writeHead(404, { "content-type": "application/json" }); response.end('{"error":"not_found"}'); return;
       }
       const doc = structuredClone(entry.doc);
@@ -351,6 +370,81 @@ try {
       assert.equal(published.get(pkgName).doc["dist-tags"][releaseFixture.tag], expectedVersion);
     }
     return { resumedPackages: 2, uploadedRemaining: 2, distTagRepaired: "@kaspa-x402/covenant" };
+  });
+  await check("publish conflict after stale pre-publish 404 recovers via byte-verified resume", async () => {
+    published.clear(); uploads.length = 0; distTagUpdates.length = 0;
+    postPublishMetadata404s.clear(); postPublishTarball404s.clear(); hideMetadataUntilConflict.clear(); remainingMetadata404s.clear(); remainingTarball404s.clear();
+    injected404s = 0; conflict403s = 0;
+    try {
+      const coreSeed = baselinePublished.get("@kaspa-x402/core");
+      const expectedVersion = Object.keys(coreSeed.doc.versions)[0];
+      const staleCoreDoc = structuredClone(coreSeed.doc);
+      staleCoreDoc["dist-tags"][releaseFixture.tag] = "0.0.0-stale";
+      published.set("@kaspa-x402/core", { doc: staleCoreDoc, bytes: Buffer.from(coreSeed.bytes) });
+      // Hide metadata until PUT triggers a publish conflict, then inject 2 more 404s to force a retry cycle.
+      hideMetadataUntilConflict.set("@kaspa-x402/core", 2);
+      const copy = path.join(temporary, "conflict-resume"); fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+      fs.rmSync(path.join(copy, "publication.json"), { force: true });
+      const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", copy,
+        "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
+        "--registry", registry, "--tag", releaseFixture.tag, "--publish"], temporary, {
+        NODE_AUTH_TOKEN: "LOCAL_PROOF_ONLY",
+        KASPA_X402_PUBLISH_VERIFY_TIMEOUT_MS: "5000",
+        KASPA_X402_PUBLISH_VERIFY_RETRY_DELAY_MS: "20",
+      });
+      assert.equal(r.code, 0, r.stderr);
+      assert.equal(conflict403s, 1);
+      assert.ok(injected404s >= 4);
+      assert.deepEqual(uploads.map(u => u.name), ["@kaspa-x402/covenant", "@kaspa-x402/client", "@kaspa-x402/server"]);
+      assert.deepEqual(distTagUpdates, [{ name: "@kaspa-x402/core", tag: releaseFixture.tag, version: expectedVersion }]);
+      const journal = JSON.parse(fs.readFileSync(path.join(copy, "publication.json"), "utf8"));
+      const byName = Object.fromEntries(journal.packages.map(p => [p.name, p]));
+      assert.equal(byName["@kaspa-x402/core"].alreadyPublished, true);
+      assert.equal(byName["@kaspa-x402/core"].uploaded, false);
+      assert.equal(byName["@kaspa-x402/core"].distTagUpdated, true);
+      assert.equal(byName["@kaspa-x402/core"].verified, true);
+      for (const pkgName of ["@kaspa-x402/covenant", "@kaspa-x402/client", "@kaspa-x402/server"]) {
+        assert.equal(byName[pkgName].uploaded, true);
+        assert.equal(byName[pkgName].verified, true);
+      }
+      return { recoveredConflicts: conflict403s, retried404s: injected404s, uploadedRemaining: 3 };
+    } finally {
+      postPublishMetadata404s.clear(); postPublishTarball404s.clear(); hideMetadataUntilConflict.clear(); remainingMetadata404s.clear(); remainingTarball404s.clear();
+    }
+  });
+  await check("publish conflict with mismatched already-published bytes fails closed", async () => {
+    published.clear(); uploads.length = 0; distTagUpdates.length = 0;
+    postPublishMetadata404s.clear(); postPublishTarball404s.clear(); hideMetadataUntilConflict.clear(); remainingMetadata404s.clear(); remainingTarball404s.clear();
+    injected404s = 0; conflict403s = 0; registryFault = "bytes";
+    try {
+      const coreSeed = baselinePublished.get("@kaspa-x402/core");
+      const staleCoreDoc = structuredClone(coreSeed.doc);
+      staleCoreDoc["dist-tags"][releaseFixture.tag] = "0.0.0-stale";
+      published.set("@kaspa-x402/core", { doc: staleCoreDoc, bytes: Buffer.from(coreSeed.bytes) });
+      hideMetadataUntilConflict.set("@kaspa-x402/core", 0);
+      const copy = path.join(temporary, "conflict-mismatch-bytes"); fs.cpSync(releaseFixture.bundle, copy, { recursive: true });
+      fs.rmSync(path.join(copy, "publication.json"), { force: true });
+      const r = await run(process.execPath, [path.join(root, "scripts/publish-sdk-release.mjs"), "--bundle", copy,
+        "--revision", releaseFixture.revision, "--manifest-sha256", releaseFixture.manifestSha256,
+        "--registry", registry, "--tag", releaseFixture.tag, "--publish"], temporary, {
+        NODE_AUTH_TOKEN: "LOCAL_PROOF_ONLY",
+        KASPA_X402_PUBLISH_VERIFY_TIMEOUT_MS: "5000",
+        KASPA_X402_PUBLISH_VERIFY_RETRY_DELAY_MS: "20",
+      });
+      assert.notEqual(r.code, 0);
+      assert.equal(conflict403s, 1);
+      assert.match(r.stderr, /registry bytes differ/);
+      assert.equal(uploads.length, 0);
+      assert.equal(distTagUpdates.length, 0);
+      const journal = JSON.parse(fs.readFileSync(path.join(copy, "publication.json"), "utf8"));
+      assert.equal(journal.packages.length, 1);
+      assert.equal(journal.packages[0].alreadyPublished, true);
+      assert.equal(journal.packages[0].verified, false);
+      return { failedClosed: true, conflicts: conflict403s, uploads: 0, distTagUpdates: 0 };
+    } finally {
+      registryFault = undefined;
+      postPublishMetadata404s.clear(); postPublishTarball404s.clear(); hideMetadataUntilConflict.clear(); remainingMetadata404s.clear(); remainingTarball404s.clear();
+    }
   });
   for (const fault of ["metadata", "bytes"]) await check(`already-published package with mismatched ${fault} fails closed`, async () => {
     published.clear(); uploads.length = 0; distTagUpdates.length = 0; registryFault = fault;
