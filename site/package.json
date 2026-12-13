@@ -13,9 +13,9 @@
     "serve": "npm run build && node scripts/site-serve.mjs"
   },
   "dependencies": {
-    "@kaspa-x402/core": "1.0.2",
-    "@kaspa-x402/covenant": "1.0.2",
-    "@kaspa-x402/client": "1.0.2",
+    "@kaspa-x402/core": "1.0.3",
+    "@kaspa-x402/covenant": "1.0.3",
+    "@kaspa-x402/client": "1.0.3",
     "@kaspa-x402/adapters": "1.0.1",
     "@noble/curves": "2.2.0",
     "@noble/hashes": "^2.2.0"
